@@ -1,0 +1,109 @@
+name: Build Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [build-windows]
+    paths-ignore:
+      - "*.md"
+      - ".github/workflows/*.yml"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_INCREMENTAL: 0
+  TARGET: x86_64-pc-windows-msvc
+  WATCH_TARGET: x86_64-unknown-linux-musl
+  PLATFORM: windows-x64
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET" "$WATCH_TARGET"
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.PLATFORM }}
+
+      - name: Compile
+        run: cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+
+      - name: Generate installer icons
+        run: cargo xtask icons "target/$TARGET/release/bundle/icons"
+
+      - name: Compile WSL file watcher
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: cargo build --release --locked --target "$WATCH_TARGET" -p winc-watch
+
+      - name: Fetch console host
+        shell: pwsh
+        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
+
+      - name: Install native packaging tools
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+
+      - name: Write build configuration
+        run: |
+          version="$(node release/common/version.mjs)"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          node -e '
+            const fs = require("node:fs");
+            const version = process.argv[1].trim();
+            const [major, minor, patch] = version.split(/[.-+]/).map(Number);
+            const config = { version, msiVersion: `${major}.${minor}.${patch}` };
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/build-config.json", JSON.stringify(config));
+          ' "$version"
+
+      - name: Build installers
+        shell: pwsh
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase installers -Target $env:TARGET
+
+      - name: Package portable
+        shell: pwsh
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase portable -Target $env:TARGET
+
+      - name: List bundle
+        run: ls -lh "target/$TARGET/release/bundle/nsis" "target/$TARGET/release/bundle/msi" "target/$TARGET/release/bundle/portable"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winc-windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+            target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            target/x86_64-pc-windows-msvc/release/bundle/portable/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="windows-x64-$VERSION"
+          notes="Unsigned Windows x64 build of Winc $VERSION from $(git rev-parse --short HEAD). Built from the fork of DEEIX-AI/Winc; in-app updates are disabled."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes "$notes"
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "Winc $VERSION (Windows x64, unsigned)" --notes "$notes"
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            "target/$TARGET/release/bundle/nsis/Winc-$VERSION-$PLATFORM-setup.exe" \
+            "target/$TARGET/release/bundle/msi/Winc-$VERSION-$PLATFORM.msi" \
+            "target/$TARGET/release/bundle/portable/Winc-$VERSION-$PLATFORM-portable.zip"
