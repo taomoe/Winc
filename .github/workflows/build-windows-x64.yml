@@ -4,9 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [build-windows]
-    paths-ignore:
-      - "*.md"
-      - ".github/workflows/*.yml"
 
 permissions:
   contents: write
@@ -66,7 +63,7 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const version = process.argv[1].trim();
-            const [major, minor, patch] = version.split(/[.-+]/).map(Number);
+            const [major, minor, patch] = version.split(/[^0-9]+/).map(Number);
             const config = { version, msiVersion: `${major}.${minor}.${patch}` };
             fs.writeFileSync(process.env.RUNNER_TEMP + "/build-config.json", JSON.stringify(config));
           ' "$version"
